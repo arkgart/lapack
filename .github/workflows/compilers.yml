@@ -15,7 +15,7 @@ name: Compilers
 on:
   push:
     branches:
-    - master
+    - ci/xbdsdc-dqds-316
     paths:
     - .github/workflows/compilers.yml
     - codecov.yml
