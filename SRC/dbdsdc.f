@@ -46,6 +46,13 @@
 *> The code currently calls DLASDQ if singular values only are desired.
 *> However, it can be slightly modified to compute singular values
 *> using the divide and conquer method.
+*>
+*> If COMPQ = 'I' and N is larger than the divide and conquer
+*> crossover size, the singular vectors are computed by divide and
+*> conquer and the singular values by the dqds algorithm (DLASQ1), so
+*> that the singular values have high relative accuracy (in the
+*> absence of underflow and overflow) and agree with those computed
+*> for COMPQ = 'N'.
 *> \endverbatim
 *
 *  Arguments:
@@ -225,7 +232,9 @@
       INTEGER            DIFL, DIFR, GIVCOL, GIVNUM, GIVPTR, I, IC,
      $                   ICOMPQ, IERR, II, IS, IU, IUPLO, IVT, J, K, KK,
      $                   MLVL, NM1, NSIZE, PERM, POLES, QSTART, SMLSIZ,
-     $                   SMLSZP, SQRE, START, WSTART, Z
+     $                   SMLSZP, SQRE, START, WSTART, Z, IDQ, IEQ,
+     $                   IINFO
+      LOGICAL            LDQDS
       DOUBLE PRECISION   CS, EPS, ORGNRM, P, R, SN
 *     ..
 *     .. External Functions ..
@@ -236,8 +245,8 @@
 *     ..
 *     .. External Subroutines ..
       EXTERNAL           DCOPY, DLARTG, DLASCL, DLASD0, DLASDA,
-     $                   DLASDQ,
-     $                   DLASET, DLASR, DSWAP, XERBLA
+     $                   DLASDQ, DLASQ1,
+     $                   DLASET, DSWAP, XERBLA
 *     ..
 *     .. Intrinsic Functions ..
       INTRINSIC          ABS, DBLE, INT, LOG, MAX, SIGN
@@ -322,9 +331,13 @@
          CALL DCOPY( N, D, 1, Q( 1 ), 1 )
          CALL DCOPY( N-1, E, 1, Q( N+1 ), 1 )
       END IF
-      IF( IUPLO.EQ.2 ) THEN
+*     If COMPQ = 'I', a lower bidiagonal B is not rotated: B**T is
+*     upper bidiagonal with the same D and E, and its singular vectors
+*     are swapped and transposed at the end.
+*
+      LDQDS = .FALSE.
+      IF( ( IUPLO.EQ.2 ) .AND. ( ICOMPQ.NE.2 ) ) THEN
          QSTART = 5
-         IF( ICOMPQ .EQ. 2 ) WSTART = 2*N - 1
          DO 10 I = 1, N - 1
             CALL DLARTG( D( I ), E( I ), CS, SN, R )
             D( I ) = R
@@ -343,9 +356,8 @@
 *     If ICOMPQ = 0, use DLASDQ to compute the singular values.
 *
       IF( ICOMPQ.EQ.0 ) THEN
-*        Ignore WSTART, instead using WORK( 1 ), since the two vectors
-*        for CS and -SN above are added only if ICOMPQ == 2,
-*        and adding them exceeds documented WORK size of 4*n.
+*        Use WORK( 1 ): the documented WORK size for COMPQ = 'N' is
+*        4*N.
          CALL DLASDQ( 'U', 0, N, 0, 0, 0, D, E, VT, LDVT, U, LDU, U,
      $                LDU, WORK( 1 ), INFO )
          GO TO 40
@@ -382,6 +394,15 @@
       IF( ICOMPQ.EQ.2 ) THEN
          CALL DLASET( 'A', N, N, ZERO, ONE, U, LDU )
          CALL DLASET( 'A', N, N, ZERO, ONE, VT, LDVT )
+*
+*        Keep a copy of B in the last 2*N words of WORK, which divide
+*        and conquer does not use, for the singular values below.
+*
+         IDQ = 3*N*N + 2*N + 1
+         IEQ = IDQ + N
+         CALL DCOPY( N, D, 1, WORK( IDQ ), 1 )
+         CALL DCOPY( N-1, E, 1, WORK( IEQ ), 1 )
+         LDQDS = .TRUE.
       END IF
 *
 *     Scale.
@@ -522,12 +543,30 @@
          END IF
       END IF
 *
-*     If B is lower bidiagonal, update U by those Givens rotations
-*     which rotated B to be upper bidiagonal
+*     Divide and conquer computes singular values to high absolute
+*     accuracy only. Replace them by the dqds values, which have high
+*     relative accuracy and agree with those for COMPQ = 'N'. Both are
+*     within O(EPS*norm(B)) of each other, so the computed vectors
+*     still satisfy the same residual and orthogonality bounds.
 *
-      IF( ( IUPLO.EQ.2 ) .AND. ( ICOMPQ.EQ.2 ) )
-     $   CALL DLASR( 'L', 'V', 'B', N, N, WORK( 1 ), WORK( N ), U,
-     $               LDU )
+      IF( LDQDS ) THEN
+         CALL DLASQ1( N, WORK( IDQ ), WORK( IEQ ), WORK( 1 ), IINFO )
+         IF( IINFO.EQ.0 )
+     $      CALL DCOPY( N, WORK( IDQ ), 1, D, 1 )
+      END IF
+*
+*     If B is lower bidiagonal, the SVD of B**T was computed: swap and
+*     transpose U and VT.
+*
+      IF( ( IUPLO.EQ.2 ) .AND. ( ICOMPQ.EQ.2 ) ) THEN
+         DO 80 J = 1, N
+            DO 70 I = 1, N
+               P = U( I, J )
+               U( I, J ) = VT( J, I )
+               VT( J, I ) = P
+   70       CONTINUE
+   80    CONTINUE
+      END IF
 *
       RETURN
 *
