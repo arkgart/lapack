@@ -5,55 +5,61 @@ program test_dbdsdc_compact_init
     implicit none
     integer, parameter :: rk=kind(1.0d0)
     integer :: failures
-    integer, external :: ilaenv
-    external :: dbdsdc
-    integer :: n, smlsiz, info, i, trial, orient, qstart
-    integer, allocatable :: iq(:), iwork(:)
-    real(rk), allocatable :: d(:), e(:), q(:), work(:), original(:)
-    real(rk) :: u(1,1), vt(1,1), a, b
-    character :: uplo
-    logical :: ok
-    smlsiz=ilaenv(9,'DBDSDC',' ',0,0,0,0)
-    n=smlsiz+1
-    allocate(d(n), e(n-1), q(n*(2*smlsiz+40)), work(6*n), &
-             iq(n*32), iwork(8*n), original(n))
-    do i=1,n
-      original(i)=(-1.0_rk)**i
-    end do
     failures=0
-    do orient=1,2
-      if (orient==1) then
-        uplo='U'; qstart=3
-      else
-        uplo='L'; qstart=5
-      end if
-      do trial=1,2
-        d=original; e=0; iq=0
-        if (trial==1) then
-          q=0
-        else
-          q=ieee_value(0.0_rk,ieee_quiet_nan)
-        end if
-        call dbdsdc(uplo,'P',n,d,e,u,1,vt,1,q,iq,work,iwork,info)
-        ok=info==0 .and. all(d==1.0_rk)
-        do i=1,n
-          a=q(i+(qstart-1)*n)
-          b=q(i+(smlsiz+qstart-1)*n)
-          if (.not.ieee_is_finite(a) .or. .not.ieee_is_finite(b)) then
-            ok=.false.
-          else
-            ok=ok .and. abs(a)==1.0_rk .and. abs(b)==1.0_rk &
-                  .and. a*b==original(i)
-          end if
-        end do
-        print '(A,1X,A,1X,I0,1X,A,1X,I0,1X,L1)', 'DBDSDC',uplo,trial,'INFO',info,ok
-        if (.not.ok) failures=failures+1
-      end do
-    end do
-    deallocate(d, e, q, work, iq, iwork, original)
+    call check_bdsdc(failures)
     call check_lasda(failures)
     if (failures /= 0) stop 1
 contains
+    subroutine check_bdsdc(failures)
+        integer, intent(inout) :: failures
+        integer, external :: ilaenv
+        external :: dbdsdc
+        integer :: n, smlsiz, info, i, trial, orient, qstart
+        integer, allocatable :: iq(:), iwork(:)
+        real(rk), allocatable :: d(:), e(:), q(:), work(:), original(:)
+        real(rk) :: u(1,1), vt(1,1), a, b
+        character :: uplo
+        logical :: ok
+        smlsiz=ilaenv(9,'DBDSDC',' ',0,0,0,0)
+        n=smlsiz+1
+        ! N = SMLSIZ + 1, so the logarithmic terms in LDQ and LDIQ vanish.
+        allocate(d(n), e(n-1), q(n*(2*smlsiz+11)), work(6*n), &
+                 iq(3*n), iwork(8*n), original(n))
+        do i=1,n
+          original(i)=(-1.0_rk)**i
+        end do
+        do orient=1,2
+          if (orient==1) then
+            uplo='U'; qstart=3
+          else
+            uplo='L'; qstart=5
+          end if
+          do trial=1,2
+            d=original; e=0; iq=0
+            if (trial==1) then
+              q=0
+            else
+              q=ieee_value(0.0_rk,ieee_quiet_nan)
+            end if
+            call dbdsdc(uplo,'P',n,d,e,u,1,vt,1,q,iq,work,iwork,info)
+            ok=info==0 .and. all(d==1.0_rk)
+            do i=1,n
+              a=q(i+(qstart-1)*n)
+              b=q(i+(smlsiz+qstart-1)*n)
+              if (.not.ieee_is_finite(a) .or. .not.ieee_is_finite(b)) then
+                ok=.false.
+              else
+                ok=ok .and. abs(a)==1.0_rk .and. abs(b)==1.0_rk &
+                      .and. a*b==original(i)
+              end if
+            end do
+            print '(A,1X,A,1X,I0,1X,A,1X,I0,1X,L1)', 'DBDSDC',uplo,trial,'INFO',info,ok
+            if (.not.ok) failures=failures+1
+          end do
+        end do
+        deallocate(d, e, q, work, iq, iwork, original)
+    end subroutine check_bdsdc
+
     subroutine check_lasda(failures)
         integer, intent(inout) :: failures
         external :: dlasda
@@ -63,11 +69,14 @@ contains
         real(rk) :: d(ld),e(ld),u(ld,sm),vt(ld,sm+1),difl(ld,2), &
             difr(ld,4),z(ld,2),poles(ld,4),givnum(ld,4),c(ld),sn(ld), &
             work(200),a(ld,ld),rec(ld,ld),err,ortho,ref, tol
-        logical :: ok
+        real(rk) :: dref(ld)
+        logical :: ok, ref_ok
         tol=100*epsilon(1.0_rk)
         do n=1,sm,2
           do sqre=0,1
             m=n+sqre
+            ref_ok=.false.
+            dref=0
             do trial=1,3
               a=0; d=0; e=0
               do i=1,n
@@ -88,9 +97,13 @@ contains
               if(trial==3) icompq=0
               call dlasda(icompq,sm,n,sqre,d,e,u,ld,vt,kk,difl,difr,z, &
                           poles,givptr,givcol,ld,perm,givnum,c,sn,work,iw,info)
-              ok=info==0 .and. all(d(1:n)>=0)
+              ok=info==0 .and. all(ieee_is_finite(d(1:n))) .and. all(d(1:n)>=0)
               if(icompq==0) then
-                ok=ok .and. all(u==0) .and. all(vt==0)
+                ! Compare values-only output with the independently checked SVD.
+                ok=ok .and. all(u==0) .and. all(vt==0) .and. ref_ok
+                if(ok) then
+                  ok=maxval(abs(d(1:n)-dref(1:n))) <= tol*maxval(dref(1:n))
+                end if
               else
                 ok=ok .and. all(ieee_is_finite(u(1:n,1:n))) &
                       .and. all(ieee_is_finite(vt(1:m,1:m)))
@@ -118,6 +131,10 @@ contains
                   end do
                   ok=err<=tol .and. ortho<=tol
                 end if
+              end if
+              if(trial==1) then
+                ref_ok=ok
+                if(ref_ok) dref(1:n)=d(1:n)
               end if
               print '(A,3(1X,I0),1X,A,1X,I0,1X,L1)', 'DLASDA',n,sqre,trial,'INFO',info,ok
               if(.not.ok) failures=failures+1
